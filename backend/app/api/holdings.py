@@ -15,14 +15,14 @@ from ..db import get_db, like_escape
 from ..models import (INACTIVE_STATUSES, LOAN_ACTIVE, STATUS_AVAILABLE,
                       STATUS_LOST, STATUS_SUSPENDED, STATUS_WITHDRAWN,
                       CallNoCounter, HoldingORM, LoanORM, RecordORM)
-from ..services.batch import (barcode_key, check_barcode_digits, create_holdings,
-                              next_withdraw_no, raise_withdraw_seq)
+from ..services.batch import (barcode_digits_list, barcode_key, check_barcode_digits,
+                              create_holdings, next_withdraw_no, raise_withdraw_seq)
 from ..services.circulation import (active_loan_for_holding,
                                     active_loan_holding_ids, lock_record)
 from ..services import item_lifecycle, record_projection
 from ..services import reservations as reservation_service
 from ..services.sorting import apply_sort
-from ..services.paging import paginate
+from ..services.paging import decode_cursor, keyset_page, paginate
 from ..core.route_meta import api
 from ..schemas import HoldingPage
 
@@ -48,6 +48,24 @@ WITHDRAWN_SORTS = {
     "withdraw_no": HoldingORM.withdraw_no,
     "title": RecordORM.title_norm,
 }
+
+
+def _apply_barcode_range(query, barcode_from: str | None, barcode_to: str | None):
+    """按条码号段筛选（含起止，闭区间）。
+
+    与财产登记表同口径：条码按位数补零存储，字符串序即数字序，故直接用
+    `barcode >= from AND barcode <= to`。只填一端表示单边不限；起止倒置
+    时直接 400，避免静默返回空表让馆员以为号段里没有书。
+    """
+    start = (barcode_from or "").strip()
+    end = (barcode_to or "").strip()
+    if start and end and start > end:
+        raise HTTPException(400, f"起始条码不能大于结束条码：{start} > {end}")
+    if start:
+        query = query.filter(HoldingORM.barcode >= start)
+    if end:
+        query = query.filter(HoldingORM.barcode <= end)
+    return query
 
 
 def _lock_holdings(db: Session, ids: list[int]) -> dict[int, HoldingORM]:
@@ -124,7 +142,10 @@ def last_barcode(request: Request, library_id: int | None = None,
     num = mine_num if mine_code is not None else lib_num
     return {"last": code, "num": num if num >= 0 else None,
             "library_id": lib_id, "scope_used": used, "operator": who,
-            "library_last": lib_code, "library_num": lib_num if lib_num >= 0 else None}
+            "library_last": lib_code, "library_num": lib_num if lib_num >= 0 else None,
+            # 当前图书库实际生效的条码位数（按库覆盖优先，否则全局默认）：
+            # 编目页录入手工条码时按它补零/校验，不能再用全局设置。
+            "barcode_digits": barcode_digits_list(db, lib_id)}
 
 
 @router.get("/holdings/preview")
@@ -151,7 +172,7 @@ def preview_barcodes(count: int = Query(1, ge=1, le=99),
         from ..services.batch import _barcode_digits
         counter = db.get(CallNoCounter, barcode_key(lib_id))
         cur = counter.current_seq if counter else 0
-        digits = _barcode_digits(db)
+        digits = _barcode_digits(db, lib_id)
         codes = [f"{cur + i + 1:0{digits}d}" for i in range(count)]
     conflicts = [c for c in codes
                  if db.query(HoldingORM.id).filter(HoldingORM.library_id == lib_id,
@@ -164,18 +185,24 @@ def preview_barcodes(count: int = Query(1, ge=1, le=99),
 def list_holdings(
     library_id: int | None = None,
     q: str | None = None,
+    barcode_from: str | None = Query(None, max_length=32, description="条码号段起（含）"),
+    barcode_to: str | None = Query(None, max_length=32, description="条码号段止（含）"),
     location: str | None = None,
     record_id: int | None = None,
     status: str = Query("active", description="active（默认，仅在架）| all | 具体状态"),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
+    cursor: str | None = Query(None, description="keyset 游标；传入后按馆藏主键翻页，忽略 page"),
+    limit: int | None = Query(None, ge=1, le=500, description="keyset 每页条数，缺省用 page_size"),
+    with_count: bool = Query(False, description="是否计算 total；深翻页默认不算计数"),
     sort: str | None = None, order: str | None = None,
     db: Session = Depends(get_db),
 ):
     """跨记录的条码总览（条码管理页用）。
 
     与 `/records/{id}/holdings` 的区别：这是全馆视角，支持按图书库、条码片段、
-    馆藏地点、状态筛选，供批量核对、改号与清理。
+    条码号段（`barcode_from` / `barcode_to`，含起止）、馆藏地点、状态筛选，供批量
+    核对、改号与清理。
 
     `sort` / `order`：点击表头排序（白名单见 `HOLDING_SORTS`）。**不给 sort 时
     保持原默认顺序** `library_id, barcode`（`then` 参数原样保留，别静默改掉）。
@@ -190,6 +217,7 @@ def list_holdings(
         query = query.filter(HoldingORM.record_id == record_id)
     if q:
         query = query.filter(HoldingORM.barcode.ilike(f"%{like_escape(q.strip())}%", escape="\\"))
+    query = _apply_barcode_range(query, barcode_from, barcode_to)
     if location:
         query = query.filter(HoldingORM.location == location)
     if status == "available":
@@ -205,10 +233,19 @@ def list_holdings(
     elif status != "all":
         query = query.filter(HoldingORM.status ==
                              (STATUS_AVAILABLE if status == "active" else status))
-    total, rows = paginate(apply_sort(query, HOLDING_SORTS, sort, order,
-                                      default="library_id", default_order="asc",
-                                      tiebreak=HoldingORM.id, then=("barcode",)),
-                           page, page_size)
+    if cursor:
+        # keyset 深翻页：主键游标，不做 OFFSET，耗时不随页码增长；
+        # 计数仅在 with_count 时计算（首屏/按需）。
+        after = decode_cursor(cursor)
+        size = limit or page_size
+        rows, next_cursor = keyset_page(query, HoldingORM.id, after, size)
+        total = query.order_by(None).count() if with_count else None
+    else:
+        total, rows = paginate(apply_sort(query, HOLDING_SORTS, sort, order,
+                                           default="library_id", default_order="asc",
+                                           tiebreak=HoldingORM.id, then=("barcode",)),
+                               page, page_size)
+        next_cursor = None
     loan_map: dict[int, LoanORM] = {}
     if rows:
         for loan in (db.query(LoanORM)
@@ -217,6 +254,7 @@ def list_holdings(
             loan_map[loan.holding_id] = loan
     return {
         "total": total, "page": page, "page_size": page_size,
+        "next_cursor": next_cursor,
         "items": [{
             "id": h.id, "barcode": h.barcode, "record_id": h.record_id,
             "library_id": h.library_id, "location": h.location,
@@ -241,11 +279,14 @@ def list_holdings(
 @api(module="barcodes")
 def list_withdrawn(
     library_id: int | None = None,
+    status: str | None = None,
     reason: str | None = None,
     # 用原生 date 类型：非法日期由 FastAPI 直接 422，不再 DataError 500
     date_from: date | None = None,
     date_to: date | None = None,
     q: str | None = None,
+    barcode_from: str | None = Query(None, max_length=32, description="条码号段起（含）"),
+    barcode_to: str | None = Query(None, max_length=32, description="条码号段止（含）"),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
     sort: str | None = None, order: str | None = None,
@@ -253,7 +294,7 @@ def list_withdrawn(
 ):
     """注销清单（对标旧版系统「图书注销分类统计」的可查明细）。
 
-    支持按图书库 / 注销原因 / 注销时间段 / 条码或题名片段筛选，供核对与上报。
+    支持按图书库 / 注销原因 / 注销时间段 / 条码或题名片段 / 条码号段筛选，供核对与上报。
     `sort` / `order`：点击表头排序（白名单见 `WITHDRAWN_SORTS`）；不给时保持原默认
     `withdrawn_at DESC, id DESC`（tie-breaker 传表达式，逐字保留）。
     """
@@ -262,6 +303,10 @@ def list_withdrawn(
              .filter(HoldingORM.status.in_(INACTIVE_STATUSES)))
     if library_id:
         query = query.filter(HoldingORM.library_id == library_id)
+    if status and status != "all":
+        if status not in INACTIVE_STATUSES:
+            raise HTTPException(400, "status 只能是 WITHDRAWN、LOST 或 all")
+        query = query.filter(HoldingORM.status == status)
     if reason:
         query = query.filter(HoldingORM.withdraw_reason == reason)
     if date_from:
@@ -272,6 +317,7 @@ def list_withdrawn(
         s = q.strip()
         query = query.filter(HoldingORM.barcode.ilike(f"%{like_escape(s)}%", escape="\\")
                              | RecordORM.title_norm.ilike(f"%{like_escape(s)}%", escape="\\"))
+    query = _apply_barcode_range(query, barcode_from, barcode_to)
     total, rows = paginate(apply_sort(query, WITHDRAWN_SORTS, sort, order,
                                       default="withdrawn_at", default_order="desc",
                                       tiebreak=HoldingORM.id.desc()),
@@ -595,7 +641,7 @@ def update_holding(holding_id: int, payload: HoldingUpdate, db: Session = Depend
         new_bc = payload.barcode.strip()
         # 位数必须是「全局设置 → 条码位数」里允许的位数之一（硬拦，与新增条码同一规则）
         try:
-            check_barcode_digits(db, new_bc)
+            check_barcode_digits(db, new_bc, h.library_id)
         except ValueError as e:
             raise HTTPException(400, str(e))
         # 查重限定本库（跨库允许同号）

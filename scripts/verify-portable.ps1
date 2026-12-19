@@ -1,4 +1,10 @@
-﻿[CmdletBinding()]
+﻿# 便携包冒烟测试（BE-03 CI 复用）。
+# 用法：
+#   pwsh -File scripts/verify-portable.ps1 -Stage <便携包根目录>
+# Stage 下需有 runtime\python\python.exe、runtime\pgsql\bin、backend\scripts\portable_db.py。
+# 脚本起独立临时 PG（端口 55439）与临时后端（端口 55440），结束后清理临时目录与进程；
+# 不占用开发 / 后端线测试可能使用的 55432。
+[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Stage,
     [string]$PortableDbScript = ''

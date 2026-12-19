@@ -7,11 +7,11 @@ import os
 import tempfile
 from collections.abc import Iterator
 from contextlib import closing
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import func, literal, select
-from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse
@@ -21,26 +21,74 @@ from ..core.marc import MarcWriteError, Record
 from ..core.validators import LEVEL_ERROR, validate
 from ..db import get_db
 from ..models import CallNoCounter, HoldingORM, RecordORM
-from ..services import record_to_orm_values
-from ..io.excel import (missing_required, read_delivery_with_meta, row_extras,
-                        row_to_draft_record)
+from ..io.excel import (missing_required, read_delivery_with_meta, row_to_draft_record)
 from ..io.iso import parse_response_fields, read_iso
 from ..core.route_meta import api
 
 router = APIRouter(prefix="/import", tags=["import-export"])
 
-# 单文件上限 256MB：3 万册 ISO 约 30MB，余量 8 倍。旧实现 file.read() 全量进内存
-# 且解析后的 Record 列表再翻一倍驻留，一个超大的"上传"就能打爆单机内存。
-MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+#: 按文件类型设大小上限（字节）。ISO 为定长记录文本，可较大；xlsx 是压缩包，
+#: 解析压力在解压与行遍历，上限收小一些。超限返回 413，提示分批导入。
+_UPLOAD_LIMITS = {
+    "iso": 256 * 1024 * 1024,
+    "xlsx": 64 * 1024 * 1024,
+}
+#: 兼容既有引用：默认上限取 ISO 档。
+MAX_UPLOAD_BYTES = _UPLOAD_LIMITS["iso"]
+
+_CHUNK_SIZE = 1024 * 1024
+
+
+def limit_for(kind: str) -> int:
+    """按文件类型取大小上限；未知类型退回 ISO 默认档。"""
+    return _UPLOAD_LIMITS.get(kind, MAX_UPLOAD_BYTES)
 
 
 def read_upload(file: UploadFile) -> bytes:
-    """读上传文件，超上限直接 413（ISO / Excel / 后台任务导入共用的唯一入口）。"""
+    """读上传文件，超上限直接 413（预览/小文件路径共用入口）。
+
+    后台批量导入请走 `save_upload_to_temp()`：分片落盘，不把整块文件读进内存。
+    """
     data = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(
             413, f"文件超过大小上限（{MAX_UPLOAD_BYTES // (1024 * 1024)} MB），请分批导入")
     return data
+
+
+def save_upload_to_temp(file: UploadFile, kind: str, dest_dir: str | Path,
+                        target_name: str | None = None) -> Path:
+    """分片落盘上传文件，不把整块读进内存；超上限直接 413。
+
+    - 每次只读 1 MB 分片写盘，请求内存里不留全量副本；
+    - 超限立即中断并删掉已写的半截文件；
+    - `target_name` 指定落盘文件名（后台任务用 `<job_id>.bin` 便于清理）；
+    返回落盘路径。
+    """
+    from uuid import uuid4
+
+    limit = limit_for(kind)
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    path = dest / (target_name or f"upload-{uuid4().hex}")
+    size = 0
+    handle = open(path, "wb")
+    try:
+        while True:
+            chunk = file.file.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                raise HTTPException(
+                    413, f"文件超过{kind}上限（{limit // (1024 * 1024)} MB），请分批导入")
+            handle.write(chunk)
+    except BaseException:
+        handle.close()
+        path.unlink(missing_ok=True)
+        raise
+    handle.close()
+    return path
 
 
 def _save_records(db: Session, records: list[Record], source: str,
@@ -99,7 +147,6 @@ def _preview_verdicts(records, class_rule):
       - 资源库：原样入库（按 ISBN 去重），只统计"没有 ISBN"的条数，不拦。
     """
     from ..core import clean as cl
-    from ..core.validators import LEVEL_ERROR, validate
     from ..services.batch import shorten_record_class_nos
 
     issues = []
@@ -252,6 +299,8 @@ def import_iso(file: UploadFile = File(...), source: str = "import",
                target: str = "resource", library_id: int | None = None,
                barcode_start: str = "",
                force: bool = False, mapping: str = "",
+               new_library_name: str | None = Query(None, max_length=64),
+               barcode_digits: str | None = Query(None, max_length=200),
                db: Session = Depends(get_db)):
     """导入 ISO 2709（同步；大文件请走 `POST /jobs/import-iso`）。
 
@@ -266,15 +315,30 @@ def import_iso(file: UploadFile = File(...), source: str = "import",
     见 `/import/iso/preview` 的 `field_stats`）。用它把书商数据里我们不认的字段
     搬到我们的字段上，例如 `{"909$b": "905$f"}`。
 
+    `new_library_name` / `barcode_digits`（仅 `target=records`）：导入时可直接
+    新建图书库并/或快捷设置该库允许的条码位数（JSON 数组或逗号分隔）。
+
     传了却不存在的 id 一律 **404**，不再静默落到默认库。
     """
     if target not in ("resource", "records"):
         raise HTTPException(400, "target 必须是 resource/records")
 
-    # 先校验目标库再解析/写库：坏 id 应当在**动手之前**就 404，不留半截数据。
+    new_lib_name = (new_library_name or "").strip()
+    if new_lib_name and target != "records":
+        raise HTTPException(400, "只有导入图书库时才能新建图书库")
+    # 先校验/落点再解析/写库：坏 id、新库重名或位数非法应当在动手之前报错。
+    created_lib_id: int | None = None
     if target == "records":
-        from .book_libraries import resolve_library
-        resolve_library(db, library_id)
+        from ..services.book_libraries import apply_import_library
+        try:
+            lib = apply_import_library(db, library_id, new_lib_name, barcode_digits)
+        except ValueError as e:
+            db.rollback()
+            msg = str(e)
+            raise HTTPException(409 if "同名" in msg else 404 if "不存在" in msg else 400, msg)
+        library_id = lib.id
+        if new_lib_name:
+            created_lib_id = lib.id
     start = _barcode_start_or_400(barcode_start)
     fmap = _field_mapping_or_400(mapping)
 
@@ -302,6 +366,12 @@ def import_iso(file: UploadFile = File(...), source: str = "import",
 
     result = _save_records(db, records, source=source, library_id=library_id,
                            barcode_start=start, force=force)
+    if created_lib_id and result.get("imported", 0) == 0:
+        from ..services.book_libraries import discard_new_library
+        if discard_new_library(db, created_lib_id):
+            db.commit()
+            result["library_discarded"] = True
+            result["library_id"] = None
     result["target"] = "records"
     result.update(parse_fields)
     if mapped:
@@ -411,76 +481,25 @@ def _import_delivery_to_records(db: Session, rows, library_id: int | None,
         正题名 + 出版者 + 出版年），缺任一项该行**不入库**、进 `errors`；
       - 行内建记录 + 建馆藏（条码、索书号、905 一并生成，走 `create_holdings` 同一套规则）；
       - 质检 ERROR 的行默认**拒绝**（`force=true` 才放行）—— 图书库只收校验好的记录。
-    逐行用 SAVEPOINT 隔离：某行失败（条码重复 / 位数不合规…）不影响其余行。
+    批量写入的实现在 `services.delivery_import`：按块批量 INSERT，失败回退逐行隔离。
     """
-    from ..core.clc import shorten_record_class_nos
-    from ..core.volume import derive_volume_seq
-    from ..models import RecordORM
-    from ..services.batch import create_holdings, validate_import_holding_values
-    from ..services.settings import class_no_rule
+    from ..services.delivery_import import import_delivery_rows_to_records
     from .book_libraries import resolve_library
 
     lib = resolve_library(db, library_id)      # 图书库不存在 → 404（不静默落默认库）
-    rule = class_no_rule(db)                   # 整批共用一条规则，循环里不重复查库
-    imported = skipped = with_errors = 0
-    errors: list[dict] = []
-    forced: list[dict] = []                    # force 放行的行（带原因，单列出来）
-    for r in rows:
-        if r.is_summary_row:
-            skipped += 1
-            continue
-        label = r.seq or r.title or r.isbn or "（无标号行）"
-        missing = missing_required(r)
-        if missing:
-            # 这条**没有入库**，必须计入 skipped：否则界面「导入 40 行」、文件实际
-            # 43 行，差的三条只沉在 errors 里，用户对不上账。
-            skipped += 1
-            errors.append({"row": label, "reason": "缺少必填项：" + "、".join(missing)})
-            continue
-        rec = row_to_draft_record(r)
-        cl.clean_record(rec, migrate_pinyin=True)
-        shorten_record_class_nos(rec, rule)
-        bad = [f for f in validate(rec) if f.level == LEVEL_ERROR]
-        if bad:
-            with_errors += 1
-            if not force:
-                skipped += 1        # 同上：被质检拦下的行也没进库
-                errors.append({"row": label,
-                               "reason": "质检未通过：" + "；".join(f.message for f in bad[:3])})
-                continue
-        try:
-            extras = row_extras(r)
-            validate_import_holding_values(extras, [extras["barcode"]],
-                                           (rec.first_value("690", "a") or "").strip())
-            with db.begin_nested():            # 每行一个 SAVEPOINT：失败只废这一行
-                values = record_to_orm_values(rec, source="发货清单")
-                orm = RecordORM(**values, library_id=lib.id)
-                db.add(orm)
-                db.flush()
-                orm.volume_seq = derive_volume_seq(extras["volume"])
-                create_holdings(db, orm, 1, location=extras["location"],
-                                barcodes=[extras["barcode"]], book_no=extras["book_no"],
-                                volume=extras["volume"], shelf_no=extras["shelf_no"])
-            imported += 1
-            if bad:
-                forced.append({"row": label, "reason": "；".join(f.message for f in bad[:3])})
-        except (ValueError, MarcWriteError, DataError, IntegrityError) as e:
-            errors.append({"row": label, "reason": str(e)})
-    db.commit()
+    result = import_delivery_rows_to_records(db, rows, lib, force)
     # 操作日志：整批记**一行**，口径与 ISO 直落图书库一致。
     # 发货清单一次几百行，逐条 create 会把日志页刷屏；"这批谁导的"才是要问的。
     # 用 `clear_entries()`（原地清空）而非 discard+begin：本函数在路由的子 context
     # 里跑，`ContextVar.set()` 传不回中间件（见 core/oplog.begin 的说明）。
     from ..core import oplog
     oplog.clear_entries()
+    imported = result["imported"]
     if imported:
-        oplog.append_bulk(oplog.ACTION_IMPORT, library_id=lib.id, count=imported,
-                          note=f"来源：发货清单；共 {imported} 册")
-    return {"target": "records", "library": lib.name, "library_id": lib.id,
-            "imported": imported, "updated": 0, "skipped": skipped,
-            "with_quality_errors": with_errors,
-            "forced": forced[:20], "forced_count": len(forced),
-            "errors": errors[:50], "error_count": len(errors)}
+        copies = result.get("copies", imported)
+        oplog.append_bulk(oplog.ACTION_IMPORT, library_id=result["library_id"],
+                          count=copies, note=f"来源：发货清单；{imported} 种 / {copies} 册")
+    return result
 
 
 @router.post("/delivery-excel")
@@ -490,6 +509,8 @@ def import_delivery_excel(file: UploadFile = File(...), create: bool = False,
                           force: bool = False,
                           sheet: str | None = None, header_row: int | None = None,
                           mapping: str | None = None,
+                          new_library_name: str | None = Query(None, max_length=64),
+                          barcode_digits: str | None = Query(None, max_length=200),
                           db: Session = Depends(get_db)):
     """导入发货清单：预览清洗结果；create=true 时按 `target` 落库。
 
@@ -502,6 +523,8 @@ def import_delivery_excel(file: UploadFile = File(...), create: bool = False,
       给了就以它为准；不在注册表的字段值该列不导入。
     - `library_id`：**含义随 target 变** —— `resource` 时是资源库 id（缺省「发货清单草稿」），
       `records` 时是**图书库** id（缺省默认图书库）。传了不存在的 id → 404。
+    - `new_library_name` / `barcode_digits`（仅 `target=records` 且 `create=true`）：
+      可在导入时直接新建图书库，并/或快捷设置该库允许的条码位数（JSON 数组或逗号分隔）。
     """
     if target not in ("resource", "records"):
         raise HTTPException(400, "target 必须是 resource/records")
@@ -515,10 +538,24 @@ def import_delivery_excel(file: UploadFile = File(...), create: bool = False,
         except Exception:
             raise HTTPException(400, "mapping 必须是 JSON 对象（列下标 -> 字段名）")
 
-    # 目标库先校验再解析：坏 id 应当在动手之前就 404，不留半截数据
+    new_lib_name = (new_library_name or "").strip()
+    if new_lib_name and target != "records":
+        raise HTTPException(400, "只有导入图书库时才能新建图书库")
+
+    # 目标库先校验/创建再解析文件：坏 id、新库重名或位数非法应当在动手之前报错。
+    # 新建库/改位数只随创建导入生效（预览不改库）；若后续解析失败未提交，会话关闭回滚。
+    created_lib_id: int | None = None
     if create and target == "records":
-        from .book_libraries import resolve_library
-        resolve_library(db, library_id)
+        from ..services.book_libraries import apply_import_library
+        try:
+            lib = apply_import_library(db, library_id, new_lib_name, barcode_digits)
+        except ValueError as e:
+            db.rollback()
+            msg = str(e)
+            raise HTTPException(409 if "同名" in msg else 404 if "不存在" in msg else 400, msg)
+        library_id = lib.id
+        if new_lib_name:
+            created_lib_id = lib.id
 
     rows, meta = _with_temp_xlsx(
         read_upload(file),
@@ -534,7 +571,8 @@ def import_delivery_excel(file: UploadFile = File(...), create: bool = False,
                 "missing_required": missing_required(r),
                 "warnings": r.warnings, "is_summary": r.is_summary_row}
 
-    out = {"rows": [row_json(r) for r in rows],
+    out = {"rows": [row_json(r) for r in rows[:100]],
+           "rows_total": len(rows),
            # 本次**实际读了哪张表、读了多少行**（回应用户"几千行只进了 1000 条"）
            "sheet": meta["sheet"], "sheets": meta["sheets"],
            "sheets_info": meta["sheets_info"], "read_rows": meta["data_rows"],
@@ -546,6 +584,12 @@ def import_delivery_excel(file: UploadFile = File(...), create: bool = False,
     if create:
         if target == "records":
             out["created"] = _import_delivery_to_records(db, rows, library_id, force)
+            if created_lib_id and out["created"].get("imported", 0) == 0:
+                from ..services.book_libraries import discard_new_library
+                if discard_new_library(db, created_lib_id):
+                    db.commit()
+                    out["created"]["library_discarded"] = True
+                    out["created"]["library_id"] = None
         else:
             out["created"] = _import_delivery_to_resource(db, rows, library_id)
     return out
@@ -778,6 +822,7 @@ EXPORT_COLUMNS: list[tuple[str, str, str]] = [
     ("版次", "205", "a"), ("页数", "215", "a"), ("图表", "215", "c"),
     ("尺寸", "215", "d"), ("附件", "215", "e"),
     ("语种", "101", "a"), ("分类号", "690", "a"),
+    ("著者号", "905", "Z"), ("四角号", "905", "S"),
     ("主题词", "606", "a"), ("提要", "330", "a"),
 ]
 

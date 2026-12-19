@@ -39,12 +39,17 @@ T = TypeVar("T")
 
 
 class Page(BaseModel, Generic[T]):
-    """分页响应的统一外壳（全站列表接口都用这个形状）。"""
+    """分页响应的统一外壳（全站列表接口都用这个形状）。
 
-    total: int = Field(description="满足筛选条件的总条数（不是本页条数）")
+    - `total`：满足筛选条件的总条数；keyset 游标分页未要求计数时为 None。
+    - `next_cursor`：keyset 翻页游标；旧的页码分页为 None。
+    """
+
+    total: int | None = Field(default=None, description="满足筛选条件的总条数（不是本页条数）")
     page: int = Field(ge=1, description="页码，从 1 起")
     page_size: int = Field(ge=1, description="每页条数")
     items: list[T] = Field(description="本页数据")
+    next_cursor: str | None = Field(default=None, description="下一页游标（keyset 分页）")
 
 
 class RecordListItem(BaseModel):
@@ -70,6 +75,8 @@ class RecordListItem(BaseModel):
     shelf_no: str | None = None
     pages: str | None = None
     size: str | None = None
+    author_mark: str | None = None
+    four_corner: str | None = None
     item_type: str | None = None
     reader_level: str | None = None
     call_no: str | None = None

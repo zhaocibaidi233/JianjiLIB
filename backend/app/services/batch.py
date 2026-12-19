@@ -21,12 +21,13 @@ from ..core.validators import LEVEL_ERROR, validate
 from ..core.volume import (VOLUME_SEP, call_no_base, derive_volume_seq, join_call_no)
 from ..io.iso import read_iso
 from ..models import CallNoCounter, HoldingORM, RecordORM
+from .barcode_settings import DEFAULT_BARCODE_DIGITS, barcode_digits_list
 from .settings import class_no_rule
 
 log = logging.getLogger(__name__)
 
 BARCODE_KEY_SUFFIX = "__barcode__"
-_DEFAULT_BARCODE_DIGITS = 7
+_DEFAULT_BARCODE_DIGITS = DEFAULT_BARCODE_DIGITS
 
 
 def barcode_key(library_id: int) -> str:
@@ -68,45 +69,16 @@ def raise_withdraw_seq(db: Session, library_id: int, seq: int) -> None:
     _raise_seq(db, withdraw_key(library_id), seq)
 
 
-def barcode_digits_list(db: Session) -> list[int]:
-    """**允许的**条码位数列表（全局设置 `barcode.digits`），升序去重。
-
-    兼容两种存法：新的列表 `{"digits": [7, 8]}` 与旧的单值 `{"digits": 8}`。
-    多值是真实需求——旧库常有 7 位历史号与 8 位新号并存。
-    脏值（布尔 / 非整数 / 越界 4~16）逐项丢弃；全丢光则回退默认 `[7]`。
-    **绝不抛异常**（与 `services/settings.py` 的容错读法一致）。
-    """
-    try:
-        from ..models import Setting
-        row = db.get(Setting, "barcode")
-        if row and row.value:
-            raw = row.value.get("digits")
-            vals = raw if isinstance(raw, (list, tuple, set)) else [raw]
-            out: set[int] = set()
-            for v in vals:
-                if isinstance(v, bool):        # True/False 是 int 子类，显式排除
-                    continue
-                try:
-                    n = int(v)
-                except (TypeError, ValueError):
-                    continue
-                if 4 <= n <= 16:
-                    out.add(n)
-            if out:
-                return sorted(out)
-    except Exception:
-        pass
-    return [_DEFAULT_BARCODE_DIGITS]
-
-
-def _barcode_digits(db: Session) -> int:
-    """自动流水生成条码时用的宽度 = 允许位数里**最宽**的那个。
+def _barcode_digits(db: Session, library_id: int | None = None) -> int:
+    """自动流水生成条码时用的宽度 = 该图书库允许位数里**最宽**的那个。
 
     取最宽而不是最窄：多个位数通常意味着"历史留下了窄号、新号是宽号"
     （如 7 位旧号 + 8 位新号）。若按最窄生成，新号会**比现有新号还短**，
     等于把正在使用的号段悄悄换窄。`barcode_digits_list` 已升序，取 [-1] 即可。
+
+    未传 `library_id` 时按全局默认（兼容旧调用）；传入图书库则优先用该库设置。
     """
-    return barcode_digits_list(db)[-1]
+    return barcode_digits_list(db, library_id)[-1]
 
 
 def barcode_width(code: str) -> int:
@@ -118,19 +90,20 @@ def barcode_width(code: str) -> int:
     return len(m.group(1)) if m else 0
 
 
-def check_barcode_digits(db: Session, code: str) -> None:
-    """条码位数必须是设置里允许的位数之一，否则 `ValueError`（API 层转 400）。
+def check_barcode_digits(db: Session, code: str, library_id: int | None = None) -> None:
+    """条码位数必须是该图书库允许的位数之一，否则 `ValueError`（API 层转 400）。
 
     这是**硬拦**而非提示：图书库以条码为核心，位数不齐会让流水号、
     书标与扫描枪识别互相打架。
     """
-    allowed = barcode_digits_list(db)
+    allowed = barcode_digits_list(db, library_id)
     w = barcode_width(code)
     if w not in allowed:
         shown = " / ".join(str(a) for a in allowed)
+        where = "当前图书库" if library_id else "设置的"
         raise ValueError(
-            f"条码 {code} 是 {w} 位，不在设置的条码位数（{shown} 位）内；"
-            f"如确实要收这类条码，请先到「全局设置 → 条码位数」把它加进去")
+            f"条码 {code} 是 {w} 位，不在{where}条码位数（{shown} 位）内；"
+            "如确实要收这类条码，请在「图书库管理」或导入页把该位数加入允许范围")
 
 
 # 原子取号：一条 SQL 完成「自增 + 读回」。ON CONFLICT 的 UPDATE 会锁住已有行直到
@@ -382,6 +355,7 @@ def validate_import_holding_values(extras: dict, barcodes: list[str],
         "volume": (HoldingORM.volume.property.columns[0].type.length, "卷册号"),
         "book_no": (HoldingORM.call_no.property.columns[0].type.length, "书次号"),
         "location": (HoldingORM.location.property.columns[0].type.length, "馆藏地点"),
+        "accession_batch_no": (HoldingORM.accession_batch_no.property.columns[0].type.length, "批次号"),
     }
     for key, (limit, label) in limits.items():
         value = extras.get(key)
@@ -436,7 +410,8 @@ def make_barcode_allocator(start: str | None):
 def import_records_to_db(db: Session, records: list[Record], source: str,
                          progress_cb=None, library_id: int | None = None,
                          barcode_start: str | None = None,
-                         force: bool = False, checkpoint_cb=None) -> dict:
+                         force: bool = False, checkpoint_cb=None,
+                         cancel_cb=None) -> dict:
     """导入管线：清洗 -> 分类号截取 -> 质检 -> **建记录 + 建馆藏**（分批提交）。
 
     本函数**只**服务于「外部文件直落图书库」（`POST /import/iso?target=records`、
@@ -563,12 +538,19 @@ def import_records_to_db(db: Session, records: list[Record], source: str,
             skipped += 1
             errors.append({"row": label, "reason": str(exc)})
 
+    processed = 0
     try:
         # 整批导入期间走号段预分配：否则每册都要 UPSERT 一次 callno_counters，
         # 行锁一直持有到 500 条一批的 commit，同库其它终端取号会排队到整批结束
         # 。代价是允许跳号，见 bump_counter_block 的说明。
+        if cancel_cb:
+            cancel_cb()
         with bulk_import_mode():
             for processed, rec in enumerate(records, 1):
+                # 取消检查无需每行一次 SQL：每 100 条查一次状态列足够及时，
+                # 又不会把 6 万条 ISO 变成 6 万次额外往返。
+                if cancel_cb and processed % 100 == 0:
+                    cancel_cb()
                 process_record(rec, processed)
                 # 拒绝行也要推进批次，不能因 continue 跳过所有检查点。
                 if (progress_cb or checkpoint_cb) and processed % 500 == 0:
@@ -584,9 +566,14 @@ def import_records_to_db(db: Session, records: list[Record], source: str,
                        skipped=skipped + rolled_back + max(processed - imported - skipped, 0),
                        rolled_back=rolled_back, unprocessed=max(total - processed, 0),
                        aborted=True)
-        errors.append({"row": f"第 {processed} 条/批次提交", "reason": str(exc)})
-        partial["write_errors"] = errors[:19] + [errors[-1]]
-        partial["error_count"] = len(errors)
+        from .jobs import JobCancelled
+        if isinstance(exc, JobCancelled):
+            partial.pop("aborted", None)
+            partial["cancelled"] = True
+        else:
+            errors.append({"row": f"第 {processed} 条/批次提交", "reason": str(exc)})
+            partial["write_errors"] = errors[:19] + [errors[-1]]
+            partial["error_count"] = len(errors)
         collect_committed_log()
         raise ImportBatchError(exc, partial) from exc
     collect_committed_log()
@@ -594,7 +581,7 @@ def import_records_to_db(db: Session, records: list[Record], source: str,
 
 
 def recover_interrupted_jobs(db: Session) -> int:
-    """应用启动时调用：把遗留的 running / pending 任务标记为 error。
+    """应用启动时调用：把遗留的 running / pending / cancelling 任务标记为 error。
 
     后台任务跑在进程内（FastAPI BackgroundTasks），进程一重启执行体就没了，
     状态行会永远停在 running —— 前端进度条永远转圈。启动时统一判死。
@@ -603,7 +590,7 @@ def recover_interrupted_jobs(db: Session) -> int:
     """
     from ..models import Job
     n = (db.query(Job)
-         .filter(Job.status.in_(["running", "pending"]))
+         .filter(Job.status.in_(["running", "pending", "cancelling"]))
          .update({Job.status: "error",
                   Job.error: "服务重启，任务中断（结果未知，请核对数据后重试）"},
                  synchronize_session=False))
@@ -615,7 +602,9 @@ def run_iso_import_job(job_id: int, data: bytes, source: str,
                        library_id: int | None = None, target: str = "records",
                        barcode_start: str | None = None, force: bool = False,
                        mapping: dict | None = None,
-                       operator: str | None = None) -> None:
+                       operator: str | None = None,
+                       created_library: bool = False,
+                       resume_from: int = 0) -> None:
     """后台任务：ISO 文件导入，进度写 jobs 表。
 
     `target` 决定落点（2026-10-07 起 ISO 与发货清单两条路径口径一致）：
@@ -631,19 +620,49 @@ def run_iso_import_job(job_id: int, data: bytes, source: str,
     """
     from ..db import SessionLocal
     from ..models import Job
+    from .jobs import JobCancelled, ensure_not_cancelled
     db = SessionLocal()
     # 后台任务不在 HTTP 中间件的管辖范围内，操作日志的收集要自己开（见 docstring）
     oplog.begin()
     parse_errors: list = []
     mapped: list[str] = []
+
+    def discard_new_library_if_empty(result_obj: dict | None) -> dict:
+        """本次任务新建的图书库若 0 条入库，回收空库（含设置/计数器）；不 commit。"""
+        out = result_obj if isinstance(result_obj, dict) else {}
+        if not created_library or not library_id:
+            return out
+        if int(out.get("imported") or 0) > 0:
+            return out
+        from .book_libraries import discard_new_library
+        if discard_new_library(db, library_id):
+            out["library_discarded"] = True
+            out["library_id"] = None
+        return out
+
     try:
         job = db.get(Job, job_id)
+        if job is None:
+            return
+        if job.status in ("cancelling", "cancelled"):
+            # 排队期间就被用户取消了：不要启动解析/写库；若本次新建了空库一并回收
+            job.status = "cancelled"
+            job.result = discard_new_library_if_empty(job.result or {"imported": 0, "copies": 0})
+            job.message = ("已取消；新建的空图书库已回收"
+                           if job.result.get("library_discarded") else "已取消")
+            db.commit()
+            return
         job.status = "running"
         job.message = "解析文件"
         job.progress = 5
         db.commit()
 
         records, parse_errors = read_iso(data)
+        ensure_not_cancelled(db, job_id)
+        # 断点续导：跳过上次已处理的前 resume_from 条（任务结果里的 processed 口径
+        # 随本次提交一起记回 jobs 表，供下次续传定位）。
+        if resume_from > 0:
+            records = records[resume_from:]
         total = len(records)
         job.message = f"解析到 {total} 条记录"
         db.commit()
@@ -656,6 +675,7 @@ def run_iso_import_job(job_id: int, data: bytes, source: str,
             for rec in records:
                 apply_field_mapping(rec, mapping, tally=tally)
             mapped = format_mapping_totals(tally)
+        ensure_not_cancelled(db, job_id)
 
         if target == "resource":
             from .resource_cache import import_iso_records_to_library
@@ -665,6 +685,7 @@ def run_iso_import_job(job_id: int, data: bytes, source: str,
             result["imported"] = result.pop("added")
         else:
             def checkpoint(done: int, t: int, snapshot: dict):
+                ensure_not_cancelled(db, job_id)
                 job.progress = 5 + int(90 * done / max(t, 1))
                 job.message = f"导入中 {done}/{t}"
                 job.result = {**snapshot, "parse_errors": parse_errors[:10],
@@ -673,18 +694,47 @@ def run_iso_import_job(job_id: int, data: bytes, source: str,
             result = import_records_to_db(db, records, source,
                                           library_id=library_id,
                                           barcode_start=barcode_start, force=force,
-                                          checkpoint_cb=checkpoint)
+                                          checkpoint_cb=checkpoint,
+                                          cancel_cb=lambda: ensure_not_cancelled(db, job_id))
+        if target == "records":
+            result = discard_new_library_if_empty(result)
         result["parse_errors"] = parse_errors[:10]
         if mapped:
             result["mapped"] = mapped
+        # 已处理进度回写：processed 为含续导偏移的累计条数，供下次断点续传定位。
+        result["resume_from"] = resume_from
+        result["processed"] = resume_from + int(result.get("processed", 0))
         job.status = "done"
         job.progress = 100
-        job.message = "完成"
+        job.message = ("完成（未导入有效记录，新建空图书库已回收）"
+                       if result.get("library_discarded") else "完成")
         job.result = result
         db.commit()
     except Exception as e:
         db.rollback()
         job = db.get(Job, job_id)
+        if job is None:
+            return
+        cancelled = isinstance(e, JobCancelled) or (
+            isinstance(e, ImportBatchError) and isinstance(e.__cause__, JobCancelled))
+        if cancelled:
+            base = (e.result if isinstance(e, ImportBatchError)
+                    else (job.result or {"imported": 0, "copies": 0}))
+            result = {**base, "parse_errors": parse_errors[:10],
+                      **({"mapped": mapped} if mapped else {})}
+            if target == "records":
+                result = discard_new_library_if_empty(result)
+            job.status = "cancelled"
+            job.error = None
+            job.result = result
+            msg = f"已停止；已提交 {result.get('imported', 0)} 条"
+            if result.get("total") is not None:
+                msg += f"（已处理 {result.get('processed', 0)}/{result.get('total')}）"
+            if result.get("library_discarded"):
+                msg += "；新建的空图书库已回收"
+            job.message = msg
+            db.commit()
+            return
         job.status = "error"
         job.error = str(e)[:800]
         if isinstance(e, ImportBatchError):
@@ -697,7 +747,11 @@ def run_iso_import_job(job_id: int, data: bytes, source: str,
                                           + [{"row": "批次", "reason": str(e)}],
                           "error_count": previous.get("error_count", 0) + 1,
                           "parse_errors": parse_errors[:10]}
+        if target == "records":
+            job.result = discard_new_library_if_empty(job.result)
         job.message = f"失败；已提交 {job.result.get('imported', 0)} 条"
+        if job.result.get("library_discarded"):
+            job.message += "；新建的空图书库已回收"
         db.commit()
     finally:
         # 管线已经剔除回滚行、只保留 commit 汇总；任务 error 不能抹掉已写业务账。
@@ -834,7 +888,7 @@ def create_holdings(db: Session, orm: RecordORM, copies: int,
 
     # 条码序列：显式列表 > 起始号递增 > 自动流水
     n = len(barcodes) if barcodes else max(1, copies)
-    digits = _barcode_digits(db)
+    digits = _barcode_digits(db, lib_id)
 
     def barcode_seq(count: int, start: str | None, explicit: list[str] | None):
         if explicit:
@@ -850,7 +904,7 @@ def create_holdings(db: Session, orm: RecordORM, copies: int,
             for i in range(count):
                 yield f"{prefix}{base + i:0{width}d}"
         else:
-            for _ in range(count):
+            for _n in range(count):
                 yield f"{_next_seq(db, barcode_key(lib_id)):0{digits}d}"
 
     holdings = []
@@ -869,9 +923,9 @@ def create_holdings(db: Session, orm: RecordORM, copies: int,
     # 按册落到 holdings.volume 与 call_no 的卷册后缀上。
     base_call = call_no_base(call_no, volume) if per_copy_volumes else call_no
     for i, code in enumerate(codes):
-        # 位数必须是「全局设置 → 条码位数」里允许的位数之一（硬拦，见 check_barcode_digits）。
-        # 自动流水分支按最窄位数生成，天然合规；显式条码与起始号递增都可能不合规。
-        check_barcode_digits(db, code)
+        # 位数必须是当前图书库允许的条码位数之一（硬拦，见 check_barcode_digits）。
+        # 自动流水分支按库设置的宽度生成，天然合规；显式条码与起始号递增都可能不合规。
+        check_barcode_digits(db, code, lib_id)
         # 查重限定本库：不同图书库（不同学校）各自编号，允许同号
         dup = (db.query(HoldingORM.id)
                .filter(HoldingORM.library_id == lib_id, HoldingORM.barcode == code)
