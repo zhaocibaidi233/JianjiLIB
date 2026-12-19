@@ -1,0 +1,1 @@
+import{M as r,o as u,r as i}from"./index-B5O0OEqj.js";function s(e){return e?e.scrollWidth>e.clientWidth+1:!1}function f(e){const o=i(!1);let n=null;function l(){o.value=s(e.value)}return r(()=>{typeof ResizeObserver<"u"&&(n=new ResizeObserver(l),e.value&&n.observe(e.value)),l()}),u(()=>{n==null||n.disconnect(),n=null}),{scrollable:o,update:l}}export{f as u};
